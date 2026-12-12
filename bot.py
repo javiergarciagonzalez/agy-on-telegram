@@ -310,6 +310,43 @@ def save_message_conversations(
             logger.warning(f"Error saving conversations to {CONVERSATIONS_FILE}: {e}")
 
 
+def _extract_transcript_preview(conversation_id: str) -> Optional[str]:
+    """Read the first user request from AGY's local transcript log if available."""
+    brain_root = os.path.expanduser(os.getenv("AGY_BRAIN_DIR", "~/.gemini/antigravity-cli/brain"))
+    transcript_path = os.path.join(brain_root, conversation_id, ".system_generated", "logs", "transcript.jsonl")
+    if not os.path.isfile(transcript_path):
+        return None
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
+            for _ in range(15):
+                line = f.readline()
+                if not line:
+                    break
+                try:
+                    evt = json.loads(line)
+                except Exception:
+                    continue
+                if evt.get("type") == "USER_INPUT" or evt.get("source") == "USER_EXPLICIT":
+                    raw = evt.get("content") or ""
+                    m = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw)
+                    text = m.group(1) if m else raw
+                    # Strip any remaining metadata tags
+                    text = re.sub(r"<[A-Z_]+>[\s\S]*?</[A-Z_]+>", "", text).strip()
+                    clean = " ".join(text.split())
+                    if clean:
+                        if "y solicita lo siguiente:" in clean:
+                            after = clean.split("y solicita lo siguiente:", 1)[1].strip()
+                            clean = f"🖼️ {after}" if after else "🖼️ Imagen/Archivo adjunto"
+                        elif clean.startswith("El usuario ha compartido una imagen"):
+                            clean = "🖼️ Imagen adjunta"
+                        elif clean.startswith("El usuario ha compartido un archivo"):
+                            clean = "📎 Archivo adjunto"
+                        return clean[:90]
+    except Exception:
+        pass
+    return None
+
+
 def list_recent_conversations(chat_id: int, limit: int = 8) -> List[dict]:
     """Return the most recent unique AGY conversations for a chat."""
     prefix = f"{chat_id}:"
@@ -329,7 +366,7 @@ def list_recent_conversations(chat_id: int, limit: int = 8) -> List[dict]:
             by_conv[cid] = {
                 "conversation_id": cid,
                 "updated_at": ts,
-                "preview": val.get("preview") or existing.get("preview") if existing else val.get("preview"),
+                "preview": val.get("preview") or (existing.get("preview") if existing else None),
                 "workspace": val.get("workspace") or (existing.get("workspace") if existing else None),
             }
         elif existing:
@@ -338,8 +375,11 @@ def list_recent_conversations(chat_id: int, limit: int = 8) -> List[dict]:
             if not existing.get("workspace") and val.get("workspace"):
                 existing["workspace"] = val.get("workspace")
 
-    sessions = sorted(by_conv.values(), key=lambda x: x["updated_at"], reverse=True)
-    return sessions[:limit]
+    sessions = sorted(by_conv.values(), key=lambda x: x["updated_at"], reverse=True)[:limit]
+    for s in sessions:
+        if not s.get("preview"):
+            s["preview"] = _extract_transcript_preview(s["conversation_id"])
+    return sessions
 
 
 def get_conversation_for_message(chat_id: int, message_id: Optional[int]) -> Optional[str]:
@@ -624,18 +664,21 @@ def build_sessions_message(chat_id: int) -> Tuple[str, dict]:
             {"inline_keyboard": []},
         )
 
-    lines = ["💬 **Sesiones recientes**\nToca una sesión para fijarla como activa al usar `/c`:\n"]
+    lines = [
+        "💬 **Sesiones recientes**\n"
+        "Toca una sesión para fijarla: tus próximos mensajes continuarán ese hilo automáticamente (usa `/new` para volver a chat nuevo):\n"
+    ]
     buttons = []
     for idx, s in enumerate(sessions, 1):
         cid = s["conversation_id"]
         age = _format_relative_age(s["updated_at"])
         preview = s.get("preview") or f"Sesión {cid[:8]}"
-        if len(preview) > 48:
-            preview = preview[:48] + "..."
+        if len(preview) > 68:
+            preview = preview[:68] + "..."
         ws_tag = f" · `{get_workspace_label(s['workspace'])}`" if s.get("workspace") else ""
         active_mark = "✅ " if cid == pinned else ""
-        lines.append(f"{idx}. {active_mark}**{age}**{ws_tag} — _{preview}_")
-        btn_label = f"{'✅ ' if cid == pinned else ''}#{idx} ({age}): {preview[:24]}"
+        lines.append(f"{idx}. {active_mark}**{age}**{ws_tag}\n   _{preview}_")
+        btn_label = f"{'✅ ' if cid == pinned else ''}#{idx} ({age}): {preview[:28]}"
         buttons.append([{"text": btn_label, "callback_data": f"set_session:{cid}"}])
 
     if pinned:
@@ -3086,13 +3129,23 @@ def handle_message(msg: dict):
         target_conv_id = replied_conv_id or get_active_conversation(chat_id)
         prompt = text.split("\n", 1)[1].strip()
     elif text == "/new":
-        send_message(
-            chat_id,
-            "⚠️ Por favor escribe tu prompt tras `/new` (aunque ahora cualquier mensaje sin `/c` ni respuesta a un hilo ya inicia un chat nuevo de forma automática).",
-            reply_to_id=msg_id,
-        )
+        had_pinned = bool(get_active_conversation(chat_id))
+        if had_pinned:
+            set_active_conversation(chat_id, None)
+            send_message(
+                chat_id,
+                "🆕 **Sesión activa desfijada.** Tu próximo mensaje iniciará un chat nuevo.",
+                reply_to_id=msg_id,
+            )
+        else:
+            send_message(
+                chat_id,
+                "⚠️ Por favor escribe tu prompt tras `/new` (cualquier mensaje sin `/c`, sin sesión fijada en `/sessions` ni respuesta a un hilo ya inicia un chat nuevo).",
+                reply_to_id=msg_id,
+            )
         return
     elif text.startswith("/new ") or text.startswith("/new\n"):
+        set_active_conversation(chat_id, None)
         continue_session = False
         target_conv_id = None
         prompt = text[4:].strip()
@@ -3102,10 +3155,16 @@ def handle_message(msg: dict):
         target_conv_id = replied_conv_id
         prompt = text
     else:
-        # Default is ALWAYS a new chat if /c is not specified and not replying to a tracked thread!
-        continue_session = False
-        target_conv_id = None
-        prompt = text
+        pinned_conv_id = get_active_conversation(chat_id)
+        if pinned_conv_id:
+            continue_session = True
+            target_conv_id = pinned_conv_id
+            prompt = text
+        else:
+            # Default is a new chat if /c is not specified, no session is pinned, and not replying to a thread!
+            continue_session = False
+            target_conv_id = None
+            prompt = text
 
     if not prompt:
         send_message(chat_id, "⚠️ Por favor, escribe un prompt para ejecutar.", reply_to_id=msg_id)
