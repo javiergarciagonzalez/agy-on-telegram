@@ -15,10 +15,15 @@ venv/
 
 # Downloaded files & temporary storage
 images/
+files/
 *.tmp
 *.log
+*.bak*
 preferences.json
 preferences.json.tmp
+conversations.json
+conversations.json.tmp
+macros.json
 
 # System & IDE
 .DS_Store

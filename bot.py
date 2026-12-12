@@ -5,18 +5,24 @@
 import os
 import sys
 import re
+import io
 import html
 import time
 import json
 import uuid
+import wave
+import shlex
+import socket
 import signal
 import shutil
 import logging
 import getpass
 import tempfile
+import mimetypes
 import subprocess
 import threading
-from typing import List, Optional, Tuple
+import queue
+from typing import Dict, List, Optional, Tuple
 import requests
 
 try:
@@ -59,10 +65,21 @@ def find_agy_binary() -> str:
 
 AGY_BIN = find_agy_binary()
 WHISPER_ENDPOINT = os.getenv("WHISPER_ENDPOINT", "http://127.0.0.1:8765/transcribe").strip()
+WYOMING_TTS_HOST = os.getenv("WYOMING_TTS_HOST", "127.0.0.1").strip()
+WYOMING_TTS_PORT = int(os.getenv("WYOMING_TTS_PORT", "10200").strip() or "10200")
+PROJECTS_LIST_RAW = os.getenv("PROJECTS_LIST", "").strip()
+MACROS_FILE = os.getenv(
+    "MACROS_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "macros.json"),
+).strip()
 
 DEFAULT_IMAGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "images")
 IMAGE_DIR = os.getenv("IMAGE_DIR", DEFAULT_IMAGE_DIR).strip()
 os.makedirs(IMAGE_DIR, exist_ok=True)
+
+DEFAULT_FILES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "files")
+FILES_DIR = os.getenv("FILES_DIR", DEFAULT_FILES_DIR).strip()
+os.makedirs(FILES_DIR, exist_ok=True)
 
 if not TOKEN:
     logger.error("TELEGRAM_BOT_TOKEN is not set. Please configure it in your environment or .env file.")
@@ -75,6 +92,147 @@ RUNNING = True
 # In-memory storage for pending audio task confirmations
 # {task_id: {"text": str, "chat_id": int, "created_at": float}}
 pending_audio_tasks = {}
+
+# In-memory storage for currently running AGY tasks
+# {task_id: {"task_id": str, "chat_id": int, "status_msg_id": Optional[int], "user_msg_id": Optional[int],
+#            "prompt": str, "model_label": str, "created_at": float,
+#            "cancel_event": threading.Event, "proc": Optional[subprocess.Popen]}}
+active_tasks = {}
+_active_tasks_lock = threading.Lock()
+
+# In-memory buffer for Telegram media groups (albums) so multiple images sent
+# in one message are grouped into a single AGY conversation.
+MEDIA_GROUP_DEBOUNCE_SECONDS = 1.2
+pending_media_groups: Dict[Tuple[int, str], dict] = {}
+_media_groups_lock = threading.Lock()
+
+
+def build_stop_keyboard(task_id: str) -> dict:
+    """Build an inline keyboard with a Stop button for a running AGY task."""
+    return {
+        "inline_keyboard": [
+            [{"text": "🛑 Detener", "callback_data": f"stop:{task_id}"}]
+        ]
+    }
+
+
+def register_active_task(
+    task_id: str,
+    chat_id: int,
+    prompt: str,
+    model_label: str = "",
+    status_msg_id: Optional[int] = None,
+    user_msg_id: Optional[int] = None,
+) -> dict:
+    """Register a running AGY task so it can be cancelled via button or /stop."""
+    task = {
+        "task_id": task_id,
+        "chat_id": chat_id,
+        "status_msg_id": status_msg_id,
+        "user_msg_id": user_msg_id,
+        "prompt": prompt,
+        "model_label": model_label,
+        "created_at": time.time(),
+        "cancel_event": threading.Event(),
+        "proc": None,
+    }
+    with _active_tasks_lock:
+        active_tasks[task_id] = task
+    return task
+
+
+def update_active_task(task_id: str, **kwargs):
+    """Update fields on an active task entry."""
+    with _active_tasks_lock:
+        task = active_tasks.get(task_id)
+        if task:
+            task.update(kwargs)
+
+
+def unregister_active_task(task_id: Optional[str]):
+    """Remove a finished or cancelled task from the active tasks registry."""
+    if not task_id:
+        return
+    with _active_tasks_lock:
+        active_tasks.pop(task_id, None)
+
+
+def get_active_tasks_for_chat(chat_id: int) -> List[dict]:
+    """Return active, non-cancelled tasks belonging to chat_id."""
+    with _active_tasks_lock:
+        return [
+            t for t in active_tasks.values()
+            if t.get("chat_id") == chat_id and not t["cancel_event"].is_set()
+        ]
+
+
+def find_active_task_by_message(chat_id: int, message_id: int) -> Optional[dict]:
+    """Find an active task matching a status or user message ID."""
+    with _active_tasks_lock:
+        for t in active_tasks.values():
+            if t.get("chat_id") == chat_id and (
+                t.get("status_msg_id") == message_id or t.get("user_msg_id") == message_id
+            ):
+                return t
+    return None
+
+
+def _terminate_process_group(proc: Optional[subprocess.Popen]):
+    """Terminate a subprocess and all its child processes cleanly."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        else:
+            proc.terminate()
+    except ProcessLookupError:
+        return
+    except Exception as e:
+        logger.warning(f"Error sending SIGTERM to process {proc.pid}: {e}")
+
+    try:
+        proc.wait(timeout=2.5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except Exception:
+        pass
+
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    except Exception as e:
+        logger.warning(f"Error sending SIGKILL to process {proc.pid}: {e}")
+
+
+def stop_active_task(task_id: str) -> Tuple[bool, Optional[dict]]:
+    """Request cancellation of an active AGY task and terminate its subprocess."""
+    with _active_tasks_lock:
+        task = active_tasks.get(task_id)
+        if not task:
+            return False, None
+        task["cancel_event"].set()
+        proc = task.get("proc")
+
+    if proc is not None:
+        threading.Thread(target=_terminate_process_group, args=(proc,), daemon=True).start()
+    return True, task
+
+
+def finish_cancelled_task(chat_id: int, status_msg_id: Optional[int]):
+    """Update status message when an AGY task is stopped by the user."""
+    if status_msg_id:
+        edit_message(
+            chat_id,
+            status_msg_id,
+            "🛑 **Ejecución de AGY detenida por el usuario.**",
+            reply_markup={"inline_keyboard": []},
+        )
 
 # --- Persistent Model Preferences & Model Registry ---
 PREFERENCES_FILE = os.getenv(
@@ -103,7 +261,13 @@ def _load_conversations_unlocked() -> dict:
     return {}
 
 
-def save_message_conversations(chat_id: int, message_ids: List[Optional[int]], conversation_id: Optional[str]):
+def save_message_conversations(
+    chat_id: int,
+    message_ids: List[Optional[int]],
+    conversation_id: Optional[str],
+    preview: Optional[str] = None,
+    workspace: Optional[str] = None,
+):
     """Persistently map one or more Telegram message IDs to an AGY conversation ID."""
     if not conversation_id or not message_ids:
         return
@@ -111,14 +275,23 @@ def save_message_conversations(chat_id: int, message_ids: List[Optional[int]], c
     if not valid_ids:
         return
 
+    clean_preview = None
+    if preview:
+        clean_preview = " ".join(preview.split())[:80]
+
     with _conversations_lock:
         data = _load_conversations_unlocked()
         now = time.time()
         for mid in valid_ids:
-            data[f"{chat_id}:{mid}"] = {
+            entry = {
                 "conversation_id": conversation_id,
                 "updated_at": now,
             }
+            if clean_preview:
+                entry["preview"] = clean_preview
+            if workspace:
+                entry["workspace"] = workspace
+            data[f"{chat_id}:{mid}"] = entry
 
         if len(data) > MAX_CONVERSATION_ENTRIES:
             sorted_items = sorted(
@@ -135,6 +308,38 @@ def save_message_conversations(chat_id: int, message_ids: List[Optional[int]], c
             os.replace(tmp_path, CONVERSATIONS_FILE)
         except Exception as e:
             logger.warning(f"Error saving conversations to {CONVERSATIONS_FILE}: {e}")
+
+
+def list_recent_conversations(chat_id: int, limit: int = 8) -> List[dict]:
+    """Return the most recent unique AGY conversations for a chat."""
+    prefix = f"{chat_id}:"
+    with _conversations_lock:
+        data = _load_conversations_unlocked()
+
+    by_conv: Dict[str, dict] = {}
+    for key, val in data.items():
+        if not key.startswith(prefix) or not isinstance(val, dict):
+            continue
+        cid = val.get("conversation_id")
+        if not cid:
+            continue
+        ts = float(val.get("updated_at", 0) or 0)
+        existing = by_conv.get(cid)
+        if not existing or ts > existing["updated_at"]:
+            by_conv[cid] = {
+                "conversation_id": cid,
+                "updated_at": ts,
+                "preview": val.get("preview") or existing.get("preview") if existing else val.get("preview"),
+                "workspace": val.get("workspace") or (existing.get("workspace") if existing else None),
+            }
+        elif existing:
+            if not existing.get("preview") and val.get("preview"):
+                existing["preview"] = val.get("preview")
+            if not existing.get("workspace") and val.get("workspace"):
+                existing["workspace"] = val.get("workspace")
+
+    sessions = sorted(by_conv.values(), key=lambda x: x["updated_at"], reverse=True)
+    return sessions[:limit]
 
 
 def get_conversation_for_message(chat_id: int, message_id: Optional[int]) -> Optional[str]:
@@ -288,6 +493,155 @@ def build_model_selection_message(chat_id: int) -> Tuple[str, dict]:
 
     keyboard = {"inline_keyboard": keyboard_buttons}
     return text, keyboard
+
+
+def get_available_projects() -> List[Tuple[str, str]]:
+    """Discover available workspace/project directories without hardcoding personal paths."""
+    projects: List[Tuple[str, str]] = [(WORKSPACE_DIR, f"🏠 Base ({os.path.basename(WORKSPACE_DIR) or WORKSPACE_DIR})")]
+    seen = {os.path.abspath(WORKSPACE_DIR)}
+
+    if PROJECTS_LIST_RAW:
+        for raw_p in PROJECTS_LIST_RAW.split(","):
+            p = os.path.abspath(os.path.expanduser(raw_p.strip()))
+            if p and os.path.isdir(p) and p not in seen:
+                seen.add(p)
+                projects.append((p, f"📁 {os.path.basename(p)}"))
+        return projects
+
+    try:
+        entries = sorted(os.listdir(WORKSPACE_DIR), key=str.lower)
+        for name in entries:
+            if name.startswith("."):
+                continue
+            full = os.path.abspath(os.path.join(WORKSPACE_DIR, name))
+            if full in seen or not os.path.isdir(full):
+                continue
+            if os.path.isdir(os.path.join(full, ".git")):
+                seen.add(full)
+                projects.append((full, f"📁 {name}"))
+    except Exception as e:
+        logger.warning(f"Error discovering projects in {WORKSPACE_DIR}: {e}")
+
+    return projects
+
+
+def get_current_workspace(chat_id: Optional[int] = None) -> str:
+    """Return the active workspace directory for this chat."""
+    prefs = load_preferences()
+    if chat_id is not None:
+        ws = prefs.get("chat_workspaces", {}).get(str(chat_id))
+        if ws and os.path.isdir(ws):
+            return ws
+    return WORKSPACE_DIR
+
+
+def set_current_workspace(path: str, chat_id: Optional[int] = None):
+    """Persist chosen workspace directory for this chat."""
+    prefs = load_preferences()
+    if chat_id is not None:
+        prefs.setdefault("chat_workspaces", {})[str(chat_id)] = path
+    else:
+        prefs["default_workspace"] = path
+    save_preferences(prefs)
+    logger.info(f"Workspace updated to '{path}' (chat_id={chat_id})")
+
+
+def get_workspace_label(path: str) -> str:
+    if os.path.abspath(path) == os.path.abspath(WORKSPACE_DIR):
+        return f"Base ({os.path.basename(WORKSPACE_DIR) or WORKSPACE_DIR})"
+    return os.path.basename(path) or path
+
+
+def build_project_selection_message(chat_id: int) -> Tuple[str, dict]:
+    """Build message and inline keyboard for workspace/project selection."""
+    current_ws = os.path.abspath(get_current_workspace(chat_id))
+    projects = get_available_projects()
+    current_label = get_workspace_label(current_ws)
+
+    text = (
+        f"📂 **Selección de Proyecto / Workspace**\n\n"
+        f"• **Actual:** `{current_label}`\n"
+        f"• **Ruta:** `{current_ws}`\n\n"
+        f"Toca un proyecto para que las próximas ejecuciones de AGY arranquen directamente en esa carpeta:"
+    )
+
+    keyboard_buttons = []
+    for idx, (path, label) in enumerate(projects[:20]):
+        is_active = (os.path.abspath(path) == current_ws)
+        btn_text = f"✅ {label}" if is_active else label
+        keyboard_buttons.append([{"text": btn_text, "callback_data": f"set_project:{idx}"}])
+
+    return text, {"inline_keyboard": keyboard_buttons}
+
+
+def get_active_conversation(chat_id: int) -> Optional[str]:
+    prefs = load_preferences()
+    return prefs.get("chat_active_conversations", {}).get(str(chat_id))
+
+
+def set_active_conversation(chat_id: int, conversation_id: Optional[str]):
+    prefs = load_preferences()
+    convs = prefs.setdefault("chat_active_conversations", {})
+    if conversation_id:
+        convs[str(chat_id)] = conversation_id
+    else:
+        convs.pop(str(chat_id), None)
+    save_preferences(prefs)
+
+
+def get_voice_enabled(chat_id: int) -> bool:
+    prefs = load_preferences()
+    return bool(prefs.get("chat_voice_replies", {}).get(str(chat_id), False))
+
+
+def set_voice_enabled(chat_id: int, enabled: bool):
+    prefs = load_preferences()
+    prefs.setdefault("chat_voice_replies", {})[str(chat_id)] = bool(enabled)
+    save_preferences(prefs)
+
+
+def _format_relative_age(ts: float) -> str:
+    if not ts:
+        return "?"
+    diff = max(0, int(time.time() - ts))
+    if diff < 60:
+        return f"hace {diff}s"
+    if diff < 3600:
+        return f"hace {diff // 60}m"
+    if diff < 86400:
+        return f"hace {diff // 3600}h"
+    return f"hace {diff // 86400}d"
+
+
+def build_sessions_message(chat_id: int) -> Tuple[str, dict]:
+    """Build recent sessions list with inline activation buttons."""
+    sessions = list_recent_conversations(chat_id, limit=8)
+    pinned = get_active_conversation(chat_id)
+    if not sessions:
+        return (
+            "💬 **Sesiones recientes**\n\n"
+            "Todavía no hay conversaciones registradas para este chat.",
+            {"inline_keyboard": []},
+        )
+
+    lines = ["💬 **Sesiones recientes**\nToca una sesión para fijarla como activa al usar `/c`:\n"]
+    buttons = []
+    for idx, s in enumerate(sessions, 1):
+        cid = s["conversation_id"]
+        age = _format_relative_age(s["updated_at"])
+        preview = s.get("preview") or f"Sesión {cid[:8]}"
+        if len(preview) > 48:
+            preview = preview[:48] + "..."
+        ws_tag = f" · `{get_workspace_label(s['workspace'])}`" if s.get("workspace") else ""
+        active_mark = "✅ " if cid == pinned else ""
+        lines.append(f"{idx}. {active_mark}**{age}**{ws_tag} — _{preview}_")
+        btn_label = f"{'✅ ' if cid == pinned else ''}#{idx} ({age}): {preview[:24]}"
+        buttons.append([{"text": btn_label, "callback_data": f"set_session:{cid}"}])
+
+    if pinned:
+        buttons.append([{"text": "🧹 Desfijar sesión activa", "callback_data": "set_session:clear"}])
+
+    return "\n".join(lines), {"inline_keyboard": buttons}
 
 
 def handle_signal(sig, frame):
@@ -659,13 +1013,20 @@ def edit_message(
         payload["reply_markup"] = reply_markup
 
     res = tg_request("editMessageText", payload)
-    if not (res and res.get("ok")):
+    if res and res.get("ok"):
+        success = True
+    elif res and "message is not modified" in str(res.get("description", "")).lower():
+        success = True
+    else:
         payload.pop("parse_mode", None)
         payload["text"] = first_chunk
         res2 = tg_request("editMessageText", payload)
-        success = bool(res2 and res2.get("ok"))
-    else:
-        success = True
+        success = bool(
+            res2 and (
+                res2.get("ok")
+                or "message is not modified" in str(res2.get("description", "")).lower()
+            )
+        )
 
     if len(chunks) > 1:
         for chunk in chunks[1:]:
@@ -674,6 +1035,12 @@ def edit_message(
                 out_message_ids.extend(extra_ids)
 
     return success
+
+
+def delete_message(chat_id: int, message_id: int) -> bool:
+    """Delete an existing message in Telegram."""
+    res = tg_request("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+    return bool(res and res.get("ok"))
 
 
 def answer_callback_query(callback_query_id: str, text: Optional[str] = None):
@@ -799,6 +1166,116 @@ def _parse_agy_json_output(raw_stdout: str) -> Tuple[str, Optional[str]]:
     return text, None
 
 
+def _format_elapsed(seconds: float) -> str:
+    """Format elapsed seconds into a compact human-readable duration."""
+    secs = max(0, int(seconds))
+    if secs < 60:
+        return f"{secs}s"
+    mins, rem = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m {rem:02d}s"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}h {mins:02d}m"
+
+
+def _sanitize_inline(text: str, max_len: int = 70) -> str:
+    """Flatten newlines and strip backticks for safe inline Telegram formatting."""
+    clean = " ".join(str(text).replace("`", "'").split())
+    if len(clean) > max_len:
+        return clean[: max_len - 3] + "..."
+    return clean
+
+
+def _summarize_tool_call(tool_name: str, params: dict) -> str:
+    """Return a short, informative summary of a tool invocation."""
+    if not isinstance(params, dict):
+        return ""
+    if params.get("toolSummary"):
+        return _sanitize_inline(params["toolSummary"], 65)
+    if params.get("CommandLine"):
+        return _sanitize_inline(params["CommandLine"], 65)
+    if params.get("Path"):
+        return _sanitize_inline(os.path.basename(str(params["Path"])) or str(params["Path"]), 55)
+    if params.get("Role"):
+        return _sanitize_inline(params["Role"], 55)
+    if params.get("query"):
+        return _sanitize_inline(params["query"], 60)
+    if params.get("Action") and params.get("TaskId"):
+        return _sanitize_inline(f"{params['Action']} {params['TaskId']}", 55)
+    for val in params.values():
+        if isinstance(val, str) and val.strip():
+            return _sanitize_inline(val, 55)
+    return ""
+
+
+def _read_log_tail(log_path: Optional[str], max_len: int = 110) -> str:
+    """Safely read the last non-empty line of a background task log file."""
+    if not log_path or not os.path.isfile(log_path):
+        return ""
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 4096))
+            chunk = f.read()
+        for line in reversed(chunk.splitlines()):
+            stripped = line.strip()
+            if stripped:
+                return _sanitize_inline(stripped, max_len)
+    except Exception:
+        pass
+    return ""
+
+
+def _build_live_status_text(
+    action_label: str,
+    model_label: str,
+    started_at: float,
+    active_tools: Dict[int, dict],
+    background_tasks: Dict[str, dict],
+    recent_steps: List[str],
+    partial_response: str,
+) -> str:
+    """Build a concise, Telegram-safe live progress message (<3000 chars)."""
+    elapsed = _format_elapsed(time.time() - started_at)
+    lines = [f"🧠 **AGY ejecutando** ({action_label} • `{model_label}`) • `{elapsed}`"]
+
+    now = time.time()
+    if active_tools:
+        lines.append("\n**En curso:**")
+        for info in list(active_tools.values())[:4]:
+            t_elapsed = _format_elapsed(now - info["started_at"])
+            detail = f": `{info['detail']}`" if info.get("detail") else ""
+            lines.append(f"⚙️ `{info['name']}`{detail} ({t_elapsed})")
+
+    if background_tasks:
+        lines.append("\n**En segundo plano:**")
+        for tid, binfo in list(background_tasks.items())[:3]:
+            b_elapsed = _format_elapsed(now - binfo["started_at"])
+            short_tid = tid.split("/")[-1]
+            desc = f" — `{binfo['desc']}`" if binfo.get("desc") else ""
+            lines.append(f"⏳ `{short_tid}`{desc} ({b_elapsed})")
+            tail = _read_log_tail(binfo.get("log_path"))
+            if tail:
+                lines.append(f"   └ `{tail}`")
+
+    if recent_steps:
+        lines.append("\n**Progreso reciente:**")
+        lines.extend(recent_steps[-5:])
+
+    if partial_response.strip():
+        preview = partial_response.strip()
+        if len(preview) > 450:
+            preview = "..." + preview[-450:]
+        preview = preview.replace("```", "'''")
+        lines.append(f"\n💬 **Borrador:**\n{preview}")
+
+    text = "\n".join(lines)
+    if len(text) > 3000:
+        text = text[:2995] + "..."
+    return text
+
+
 def run_agy_subprocess(
     prompt: str,
     continue_session: bool,
@@ -807,8 +1284,9 @@ def run_agy_subprocess(
     max_retries: int = 3,
     model: Optional[str] = None,
     conversation_id: Optional[str] = None,
+    task_id: Optional[str] = None,
 ) -> Tuple[str, Optional[str]]:
-    """Run AGY in non-interactive print mode with periodic typing indicators and automatic retries."""
+    """Run AGY in non-interactive stream-json mode with live status edits and background-task updates."""
     if model is None:
         model = get_current_model(chat_id)
     model_label = get_model_label(model)
@@ -819,6 +1297,14 @@ def run_agy_subprocess(
     else:
         action_label = "Nuevo chat 🆕"
 
+    cancel_event = None
+    if task_id:
+        with _active_tasks_lock:
+            task = active_tasks.get(task_id)
+        if task:
+            cancel_event = task["cancel_event"]
+    stop_markup = build_stop_keyboard(task_id) if task_id else None
+
     cmd = [AGY_BIN]
     if conversation_id:
         cmd.extend(["--conversation", conversation_id])
@@ -826,12 +1312,13 @@ def run_agy_subprocess(
         cmd.append("-c")
     if model:
         cmd.extend(["--model", model])
-    cmd.extend(["-p", prompt, "--output-format", "json", "--dangerously-skip-permissions"])
+    cmd.extend(["-p", prompt, "--output-format", "stream-json", "--dangerously-skip-permissions"])
 
-    logger.info(f"Running AGY command: {' '.join(cmd)}")
+    active_workspace = get_current_workspace(chat_id)
+    logger.info(f"Running AGY command (cwd={active_workspace}): {' '.join(cmd)}")
 
     env = os.environ.copy()
-    env["HOME"] = WORKSPACE_DIR
+    env["HOME"] = os.path.expanduser("~")
     env["USER"] = os.environ.get("USER", os.environ.get("USERNAME", getpass.getuser()))
     user_local_bin = os.path.join(env["HOME"], ".local", "bin")
     env["PATH"] = f"{user_local_bin}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + env.get("PATH", "")
@@ -852,24 +1339,217 @@ def run_agy_subprocess(
 
     try:
         for attempt in range(1, total_attempts + 1):
+            if cancel_event and cancel_event.is_set():
+                logger.info(f"AGY task {task_id} cancelled before attempt {attempt}.")
+                return "🛑 **Ejecución de AGY detenida por el usuario.**", conversation_id
+
             logger.info(f"AGY execution attempt {attempt}/{total_attempts}: {' '.join(cmd)}")
             try:
                 proc = subprocess.Popen(
                     cmd,
-                    cwd=WORKSPACE_DIR,
+                    cwd=active_workspace,
                     env=env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    bufsize=1,
+                    start_new_session=(os.name == "posix"),
                 )
-                stdout, stderr = proc.communicate()
+                if task_id:
+                    update_active_task(task_id, proc=proc)
+                if cancel_event and cancel_event.is_set():
+                    _terminate_process_group(proc)
+
+                event_q: queue.Queue = queue.Queue()
+                stderr_lines: List[str] = []
+                raw_stdout_lines: List[str] = []
+
+                def _read_stdout():
+                    try:
+                        assert proc.stdout is not None
+                        for raw_line in proc.stdout:
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            raw_stdout_lines.append(line)
+                            try:
+                                event_q.put(("event", json.loads(line)))
+                            except json.JSONDecodeError:
+                                event_q.put(("raw", line))
+                    finally:
+                        event_q.put(("eof", None))
+
+                def _read_stderr():
+                    try:
+                        assert proc.stderr is not None
+                        for raw_line in proc.stderr:
+                            stderr_lines.append(raw_line)
+                    except Exception:
+                        pass
+
+                t_out = threading.Thread(target=_read_stdout, daemon=True)
+                t_err = threading.Thread(target=_read_stderr, daemon=True)
+                t_out.start()
+                t_err.start()
+
+                started_at = time.time()
+                last_edit_at = started_at
+                last_sent_text = ""
+                dirty = False
+                eof_seen = False
+
+                active_tools: Dict[int, dict] = {}
+                background_tasks: Dict[str, dict] = {}
+                recent_steps: List[str] = []
+                partial_response = ""
+                streamed_conv_id = conversation_id
+                final_result: Optional[dict] = None
+
+                while not eof_seen:
+                    if cancel_event and cancel_event.is_set():
+                        _terminate_process_group(proc)
+                        break
+
+                    try:
+                        kind, payload = event_q.get(timeout=0.5)
+                        # Drain any immediately queued events so we batch fast updates
+                        events_batch = [(kind, payload)]
+                        while True:
+                            try:
+                                events_batch.append(event_q.get_nowait())
+                            except queue.Empty:
+                                break
+                    except queue.Empty:
+                        events_batch = []
+
+                    for ev_kind, ev_payload in events_batch:
+                        if ev_kind == "eof":
+                            eof_seen = True
+                            break
+                        if ev_kind != "event" or not isinstance(ev_payload, dict):
+                            continue
+
+                        ev_type = ev_payload.get("event")
+                        if ev_type == "init":
+                            streamed_conv_id = ev_payload.get("conversation_id") or streamed_conv_id
+                            dirty = True
+                        elif ev_type == "step_update":
+                            su = ev_payload.get("step_update") or {}
+                            if su.get("conversation_id"):
+                                streamed_conv_id = su["conversation_id"]
+                            s_idx = su.get("step_index")
+                            s_state = su.get("state")
+                            s_type = su.get("step_type")
+
+                            if s_type == "tool":
+                                t_name = su.get("tool_name") or "tool"
+                                t_info = su.get("tool_info") or {}
+                                t_params = t_info.get("parameters") or {}
+                                summary = _summarize_tool_call(t_name, t_params)
+
+                                if s_state == "ACTIVE" and s_idx is not None:
+                                    active_tools[s_idx] = {
+                                        "name": t_name,
+                                        "detail": summary,
+                                        "started_at": time.time(),
+                                    }
+                                    dirty = True
+                                elif s_state == "DONE":
+                                    if s_idx is not None:
+                                        active_tools.pop(s_idx, None)
+                                    dur = su.get("duration_seconds")
+                                    dur_str = f" ({dur:.1f}s)" if isinstance(dur, (int, float)) else ""
+                                    detail_str = f": `{summary}`" if summary else ""
+                                    recent_steps.append(f"✅ `{t_name}`{detail_str}{dur_str}")
+
+                                    out_text = str(t_info.get("output") or "")
+                                    # Track background tasks launched by run_command / etc.
+                                    bg_match = re.search(r"Tool is running as a background task with task id:\s*(\S+)", out_text)
+                                    if bg_match:
+                                        bg_id = bg_match.group(1)
+                                        log_match = re.search(r"Task logs are available at:\s*file://(\S+)", out_text)
+                                        background_tasks[bg_id] = {
+                                            "desc": summary or t_name,
+                                            "started_at": time.time(),
+                                            "log_path": log_match.group(1) if log_match else None,
+                                        }
+                                    # Detect if manage_task killed a background task
+                                    if t_name == "manage_task" and t_params.get("Action") == "kill" and t_params.get("TaskId"):
+                                        background_tasks.pop(t_params["TaskId"], None)
+                                    dirty = True
+
+                            elif s_type == "agent_response":
+                                delta = su.get("text_delta") or ""
+                                if delta:
+                                    partial_response += delta
+                                    dirty = True
+                                if s_state == "DONE":
+                                    usage = su.get("usage") or {}
+                                    think_tok = usage.get("thinking_tokens") or 0
+                                    out_tok = usage.get("output_tokens") or 0
+                                    if think_tok or out_tok:
+                                        # A new model turn means any prior background task wait resolved or progressed
+                                        if think_tok and not delta:
+                                            recent_steps.append(f"💭 Razonamiento ({think_tok} tok)")
+                                        dirty = True
+                                    # Prune background tasks whose log files haven't changed or when manage_task/result clears them
+
+                        elif ev_type == "result":
+                            final_result = ev_payload.get("result") or {}
+                            if final_result.get("conversation_id"):
+                                streamed_conv_id = final_result["conversation_id"]
+                            background_tasks.clear()
+                            active_tools.clear()
+
+                    if status_msg_id and not eof_seen:
+                        now = time.time()
+                        has_bg_activity = bool(active_tools or background_tasks)
+                        min_interval = 1.5 if not last_sent_text else 3.0
+                        should_edit_new = dirty and (now - last_edit_at >= min_interval)
+                        should_edit_bg = has_bg_activity and (now - last_edit_at >= 60.0)
+
+                        if should_edit_new or should_edit_bg:
+                            new_text = _build_live_status_text(
+                                action_label=action_label,
+                                model_label=model_label,
+                                started_at=started_at,
+                                active_tools=active_tools,
+                                background_tasks=background_tasks,
+                                recent_steps=recent_steps,
+                                partial_response=partial_response,
+                            )
+                            if new_text != last_sent_text:
+                                try:
+                                    edit_message(chat_id, status_msg_id, new_text, reply_markup=stop_markup)
+                                    last_sent_text = new_text
+                                except Exception as me:
+                                    logger.warning(f"Failed to edit live status message: {me}")
+                            last_edit_at = now
+                            dirty = False
+
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+                proc.wait()
+                if task_id:
+                    update_active_task(task_id, proc=None)
                 last_return_code = proc.returncode
 
-                if last_return_code == 0:
-                    parsed_text, parsed_conv_id = _parse_agy_json_output(stdout)
-                    return parsed_text, (parsed_conv_id or conversation_id)
+                if cancel_event and cancel_event.is_set():
+                    logger.info(f"AGY task {task_id} stopped by user.")
+                    return "🛑 **Ejecución de AGY detenida por el usuario.**", streamed_conv_id
 
-                last_error = stderr.strip() or stdout.strip()
+                if final_result is not None:
+                    res_status = final_result.get("status", "")
+                    if last_return_code == 0 and res_status != "ERROR":
+                        resp = str(final_result.get("response") or "").strip()
+                        return (resp if resp else "✅ Tarea completada sin salida de texto."), streamed_conv_id
+                    last_error = str(final_result.get("error") or "").strip() or "".join(stderr_lines).strip()
+                elif last_return_code == 0:
+                    parsed_text, parsed_conv_id = _parse_agy_json_output("\n".join(raw_stdout_lines))
+                    return parsed_text, (parsed_conv_id or streamed_conv_id)
+                else:
+                    last_error = "".join(stderr_lines).strip() or "\n".join(raw_stdout_lines).strip()
+
                 logger.warning(
                     f"AGY attempt {attempt}/{total_attempts} failed with code {last_return_code}: {last_error[:200]}"
                 )
@@ -879,6 +1559,10 @@ def run_agy_subprocess(
                 logger.error(
                     f"AGY attempt {attempt}/{total_attempts} exception: {last_error}", exc_info=True
                 )
+
+            if cancel_event and cancel_event.is_set():
+                logger.info(f"AGY task {task_id} stopped by user.")
+                return "🛑 **Ejecución de AGY detenida por el usuario.**", conversation_id
 
             # If there are attempts left, wait and retry
             if attempt < total_attempts:
@@ -893,11 +1577,17 @@ def run_agy_subprocess(
                             f"⚠️ **Fallo temporal en AGY (intento {attempt}/{total_attempts})** [Modelo: `{model_label}`].\n"
                             f"Reintentando en {delay}s ({attempt} de {max_retries} reintentos)...\n\n"
                             f"_Error: {err_preview}_",
+                            reply_markup=stop_markup,
                         )
                     except Exception as me:
                         logger.warning(f"Failed to edit status message on retry: {me}")
 
-                time.sleep(delay)
+                if cancel_event:
+                    if cancel_event.wait(delay):
+                        logger.info(f"AGY task {task_id} cancelled during retry backoff.")
+                        return "🛑 **Ejecución de AGY detenida por el usuario.**", conversation_id
+                else:
+                    time.sleep(delay)
 
                 if status_msg_id:
                     try:
@@ -905,6 +1595,7 @@ def run_agy_subprocess(
                             chat_id,
                             status_msg_id,
                             f"🧠 **AGY ejecutando ({action_label} • {model_label} • reintento {attempt}/{max_retries})...**",
+                            reply_markup=stop_markup,
                         )
                     except Exception as me:
                         logger.warning(f"Failed to edit status message on resume: {me}")
@@ -923,6 +1614,8 @@ def run_agy_subprocess(
             )
         return err_msg, conversation_id
     finally:
+        if task_id:
+            update_active_task(task_id, proc=None)
         stop_heartbeat.set()
         t.join(timeout=1.0)
 
@@ -1013,19 +1706,231 @@ def get_system_status(chat_id: Optional[int] = None) -> str:
         os_name = "macOS" if sys.platform == "darwin" else ("Linux" if sys.platform.startswith("linux") else sys.platform)
         current_model = get_current_model(chat_id)
         current_label = get_model_label(current_model)
+        active_ws = get_current_workspace(chat_id)
+        voice_on = get_voice_enabled(chat_id) if chat_id is not None else False
 
         return (
             f"📊 **System Status ({os_name})**\n"
             f"• **Modelo activo:** `{current_label}` (`{current_model}`)\n"
+            f"• **Proyecto activo:** `{get_workspace_label(active_ws)}` (`{active_ws}`)\n"
+            f"• **Respuestas en voz (TTS):** {'🔊 Activadas' if voice_on else '🔇 Desactivadas'}\n"
             f"• **Uptime:** {uptime_str}\n"
             f"• **CPU Load:** {load_str}\n"
             f"• **RAM:** {ram_str}\n"
             f"• **AGY Binary:** `{AGY_BIN}`\n"
             f"• **Whisper API:** `{WHISPER_ENDPOINT}`\n"
-            f"• **Workspace:** `{WORKSPACE_DIR}`"
+            f"• **Wyoming TTS:** `{WYOMING_TTS_HOST}:{WYOMING_TTS_PORT}`"
         )
     except Exception as e:
         return f"Error obtaining status: {e}"
+
+
+def strip_markdown_for_tts(text: str, max_chars: int = 1800) -> str:
+    """Clean markdown/code/URLs into natural spoken text for TTS."""
+    cleaned = re.sub(r"```[\s\S]*?```", " (bloque de código omitido) ", text)
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"https?://\S+", "", cleaned)
+    cleaned = re.sub(r"[*_~>#|]", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rsplit(" ", 1)[0] + "..."
+    return cleaned
+
+
+def synthesize_tts_wav(text: str) -> Optional[bytes]:
+    """Synthesize speech WAV bytes via local Wyoming TTS (e.g. Piper)."""
+    spoken = strip_markdown_for_tts(text)
+    if not spoken:
+        return None
+    try:
+        sock = socket.create_connection((WYOMING_TTS_HOST, WYOMING_TTS_PORT), timeout=15)
+    except Exception as e:
+        logger.warning(f"Wyoming TTS unavailable at {WYOMING_TTS_HOST}:{WYOMING_TTS_PORT}: {e}")
+        return None
+
+    try:
+        payload = json.dumps({"text": spoken}).encode("utf-8")
+        header = json.dumps({"type": "synthesize", "data_length": len(payload)}).encode("utf-8") + b"\n"
+        sock.sendall(header + payload)
+
+        f = sock.makefile("rb")
+        pcm = bytearray()
+        rate, width, channels = 22050, 2, 1
+        while True:
+            line = f.readline()
+            if not line:
+                break
+            evt = json.loads(line.decode("utf-8"))
+            data_len = evt.get("data_length", 0)
+            data = json.loads(f.read(data_len).decode("utf-8")) if data_len else {}
+            if evt.get("data"):
+                data.update(evt["data"])
+            payload_len = evt.get("payload_length", 0)
+            p_bytes = f.read(payload_len) if payload_len else b""
+            evt_type = evt.get("type")
+            if evt_type == "audio-start":
+                rate = data.get("rate", 22050)
+                width = data.get("width", 2)
+                channels = data.get("channels", 1)
+            elif evt_type == "audio-chunk":
+                pcm.extend(p_bytes)
+            elif evt_type == "audio-stop":
+                break
+
+        if not pcm:
+            return None
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(width)
+            wf.setframerate(rate)
+            wf.writeframes(bytes(pcm))
+        return buf.getvalue()
+    except Exception as e:
+        logger.warning(f"Error during Wyoming TTS synthesis: {e}")
+        return None
+    finally:
+        sock.close()
+
+
+def send_tts_audio(chat_id: int, text: str, reply_to_id: Optional[int] = None) -> bool:
+    """Generate TTS audio and send it to Telegram as an audio/voice message."""
+    send_chat_action(chat_id, "record_voice")
+    wav_bytes = synthesize_tts_wav(text)
+    if not wav_bytes:
+        return False
+
+    try:
+        data: dict = {"chat_id": chat_id, "title": "AGY Audio"}
+        if reply_to_id is not None:
+            data["reply_to_message_id"] = reply_to_id
+        files = {"audio": ("agy_reply.wav", wav_bytes, "audio/wav")}
+        resp = requests.post(f"{BASE_URL}/sendAudio", data=data, files=files, timeout=30)
+        if resp.status_code == 200 and resp.json().get("ok"):
+            return True
+        logger.warning(f"sendAudio failed: {resp.status_code} {resp.text}")
+    except Exception as e:
+        logger.warning(f"Error sending TTS audio: {e}")
+    return False
+
+
+def resolve_user_file_path(raw_path: str, chat_id: Optional[int] = None) -> str:
+    """Resolve a user-supplied file path relative to the active workspace."""
+    expanded = os.path.expanduser(raw_path.strip().strip("\"'`"))
+    if os.path.isabs(expanded):
+        return os.path.abspath(expanded)
+    base_ws = get_current_workspace(chat_id)
+    return os.path.abspath(os.path.join(base_ws, expanded))
+
+
+def send_telegram_file(
+    chat_id: int,
+    file_path: str,
+    caption: Optional[str] = None,
+    reply_to_id: Optional[int] = None,
+) -> Tuple[bool, str]:
+    """Send a local image or document from the host to Telegram."""
+    if not os.path.exists(file_path):
+        return False, f"⚠️ No existe el archivo: `{file_path}`"
+    if not os.path.isfile(file_path):
+        return False, f"⚠️ La ruta no es un archivo: `{file_path}`"
+
+    size_mb = os.path.getsize(file_path) / (1024 * 1024)
+    if size_mb > 49.5:
+        return False, f"⚠️ El archivo pesa {size_mb:.1f} MB y supera el límite de Telegram (50 MB)."
+
+    ext = os.path.splitext(file_path)[1].lower()
+    is_photo = ext in {".png", ".jpg", ".jpeg", ".webp"} and size_mb < 9.5
+    method = "sendPhoto" if is_photo else "sendDocument"
+    field = "photo" if is_photo else "document"
+    mime = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+
+    data: dict = {"chat_id": chat_id}
+    if reply_to_id is not None:
+        data["reply_to_message_id"] = reply_to_id
+    if caption:
+        data["caption"] = caption[:1000]
+
+    try:
+        send_chat_action(chat_id, "upload_photo" if is_photo else "upload_document")
+        with open(file_path, "rb") as f:
+            resp = requests.post(
+                f"{BASE_URL}/{method}",
+                data=data,
+                files={field: (os.path.basename(file_path), f, mime)},
+                timeout=60,
+            )
+        if resp.status_code == 200 and resp.json().get("ok"):
+            return True, f"✅ Enviado: `{os.path.basename(file_path)}`"
+        return False, f"⚠️ Error de Telegram ({resp.status_code}): {resp.text[:200]}"
+    except Exception as e:
+        return False, f"⚠️ Error enviando archivo: {e}"
+
+
+DEFAULT_QUICK_MACROS = [
+    {"id": "git_status", "label": "📊 Git Status", "cmd": "git status -sb && git log -n 3 --oneline"},
+    {"id": "disk_ram", "label": "💾 Disco y RAM", "cmd": "df -h / && echo '---' && free -h"},
+    {"id": "docker_ps", "label": "🐳 Contenedores Docker", "cmd": "docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'"},
+    {"id": "git_diff", "label": "📝 Git Diff Stat", "cmd": "git diff --stat"},
+    {"id": "top_procs", "label": "⚙️ Top Procesos (CPU)", "cmd": "ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -n 12"},
+]
+
+
+def get_quick_macros() -> List[dict]:
+    """Load quick macros from MACROS_FILE if present, otherwise return generic defaults."""
+    try:
+        if os.path.exists(MACROS_FILE) and os.path.getsize(MACROS_FILE) > 0:
+            with open(MACROS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list) and data:
+                    return data
+    except Exception as e:
+        logger.warning(f"Error loading macros from {MACROS_FILE}: {e}")
+    return DEFAULT_QUICK_MACROS
+
+
+def build_quick_macros_message(chat_id: int) -> Tuple[str, dict]:
+    macros = get_quick_macros()
+    ws_label = get_workspace_label(get_current_workspace(chat_id))
+    text = (
+        f"⚡ **Atajos rápidos (`/quick`)**\n"
+        f"• **Proyecto activo:** `{ws_label}`\n\n"
+        f"Pulsa un botón para ejecutar el comando al instante sin gastar tokens:"
+    )
+    buttons = [
+        [{"text": m["label"], "callback_data": f"quick:{m['id']}"}]
+        for m in macros if isinstance(m, dict) and m.get("id") and m.get("label")
+    ]
+    return text, {"inline_keyboard": buttons}
+
+
+def execute_quick_macro(chat_id: int, macro_id: str) -> str:
+    macros = {m["id"]: m for m in get_quick_macros() if isinstance(m, dict) and m.get("id")}
+    macro = macros.get(macro_id)
+    if not macro:
+        return f"⚠️ Atajo `{macro_id}` no encontrado."
+    ws = get_current_workspace(chat_id)
+    cmd = macro.get("cmd", "")
+    try:
+        res = subprocess.run(
+            ["bash", "-lc", cmd],
+            cwd=ws,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        out = (res.stdout or "").strip()
+        err = (res.stderr or "").strip()
+        combined = "\n".join(part for part in [out, err] if part).strip() or "(sin salida)"
+        if len(combined) > 3200:
+            combined = combined[:3200] + "\n... (truncado)"
+        return f"⚡ **{macro['label']}** (`{get_workspace_label(ws)}`)\n```\n{combined}\n```"
+    except subprocess.TimeoutExpired:
+        return f"⏱️ El atajo **{macro['label']}** superó el límite de 15s."
+    except Exception as e:
+        return f"⚠️ Error ejecutando **{macro['label']}**: {e}"
 
 
 def deliver_agy_response(
@@ -1035,30 +1940,52 @@ def deliver_agy_response(
     status_msg_id: Optional[int] = None,
     reply_to_id: Optional[int] = None,
     user_msg_id: Optional[int] = None,
+    prompt_preview: Optional[str] = None,
 ):
     """Send or edit the AGY response in Telegram and persist message->conversation mappings."""
-    quota_markup = None
-    if "agotado la cuota o los tokens" in response or "RESOURCE_EXHAUSTED" in response:
-        quota_markup = {
-            "inline_keyboard": [
-                [{"text": "🔄 Cambiar modelo de IA", "callback_data": "open_model_menu"}]
-            ]
-        }
+    # Extract optional [[SEND_FILE:/path/to/file]] directives from response
+    file_tags = re.findall(r"\[\[SEND_FILE:([^\]]+)\]\]", response)
+    clean_response = re.sub(r"\[\[SEND_FILE:[^\]]+\]\]", "", response).strip() or response
+
+    buttons: List[List[dict]] = []
+    if "agotado la cuota o los tokens" in clean_response or "RESOURCE_EXHAUSTED" in clean_response:
+        buttons.append([{"text": "🔄 Cambiar modelo de IA", "callback_data": "open_model_menu"}])
+
+    if len(clean_response) >= 60 and WYOMING_TTS_HOST:
+        buttons.append([{"text": "🔊 Escuchar", "callback_data": "tts"}])
+
+    reply_markup = {"inline_keyboard": buttons} if buttons else None
 
     tracked_ids: List[Optional[int]] = []
     if user_msg_id is not None:
         tracked_ids.append(user_msg_id)
 
-    if status_msg_id:
+    target_reply_id = reply_to_id if reply_to_id is not None else user_msg_id
+    sent_ids = send_message(chat_id, clean_response, reply_to_id=target_reply_id, reply_markup=reply_markup)
+    tracked_ids.extend(sent_ids)
+
+    if status_msg_id and sent_ids:
+        delete_message(chat_id, status_msg_id)
+    elif status_msg_id and not sent_ids:
         out_ids: List[int] = []
-        edit_message(chat_id, status_msg_id, response, reply_markup=quota_markup, out_message_ids=out_ids)
+        edit_message(chat_id, status_msg_id, clean_response, reply_markup=reply_markup, out_message_ids=out_ids)
         tracked_ids.extend(out_ids)
-    else:
-        sent_ids = send_message(chat_id, response, reply_to_id=reply_to_id, reply_markup=quota_markup)
-        tracked_ids.extend(sent_ids)
 
     if conversation_id:
-        save_message_conversations(chat_id, tracked_ids, conversation_id)
+        save_message_conversations(
+            chat_id,
+            tracked_ids,
+            conversation_id,
+            preview=prompt_preview,
+            workspace=get_current_workspace(chat_id),
+        )
+
+    for raw_file in file_tags:
+        resolved = resolve_user_file_path(raw_file, chat_id)
+        send_telegram_file(chat_id, resolved, reply_to_id=(sent_ids[0] if sent_ids else target_reply_id))
+
+    if get_voice_enabled(chat_id) and len(clean_response) >= 20:
+        send_tts_audio(chat_id, clean_response, reply_to_id=(sent_ids[0] if sent_ids else target_reply_id))
 
 
 def handle_callback_query(cb: dict):
@@ -1074,6 +2001,54 @@ def handle_callback_query(cb: dict):
     if ALLOWED_USERS and user_id not in ALLOWED_USERS:
         logger.warning(f"Unauthorized callback from user_id={user_id} (@{username})")
         answer_callback_query(cb_id, "Acceso no autorizado.")
+        return
+
+    if data.startswith("stop:"):
+        task_id = data.split(":", 1)[1]
+        stopped, _ = stop_active_task(task_id)
+        if stopped:
+            answer_callback_query(cb_id, "🛑 Deteniendo comando...")
+            edit_message(
+                chat_id,
+                message_id,
+                "🛑 **Deteniendo ejecución de AGY...**",
+                reply_markup={"inline_keyboard": []},
+            )
+        else:
+            answer_callback_query(cb_id, "ℹ️ Esta tarea ya había finalizado.")
+            tg_request(
+                "editMessageReplyMarkup",
+                {"chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}},
+            )
+        return
+
+    if data == "stop_all":
+        tasks = get_active_tasks_for_chat(chat_id)
+        if not tasks:
+            answer_callback_query(cb_id, "No hay tareas activas.")
+            edit_message(
+                chat_id,
+                message_id,
+                "ℹ️ **No hay ningún comando de AGY ejecutándose.**",
+                reply_markup={"inline_keyboard": []},
+            )
+            return
+        for t in tasks:
+            stop_active_task(t["task_id"])
+            if t.get("status_msg_id"):
+                edit_message(
+                    chat_id,
+                    t["status_msg_id"],
+                    "🛑 **Deteniendo ejecución de AGY...**",
+                    reply_markup={"inline_keyboard": []},
+                )
+        answer_callback_query(cb_id, f"🛑 Deteniendo {len(tasks)} tarea(s)...")
+        edit_message(
+            chat_id,
+            message_id,
+            f"🛑 **Deteniendo {len(tasks)} comando(s) de AGY...**",
+            reply_markup={"inline_keyboard": []},
+        )
         return
 
     answer_callback_query(cb_id)
@@ -1104,6 +2079,59 @@ def handle_callback_query(cb: dict):
         edit_message(chat_id, message_id, msg_text, reply_markup=markup)
         return
 
+    if data.startswith("set_project:"):
+        try:
+            idx = int(data.split(":", 1)[1])
+        except ValueError:
+            return
+        projects = get_available_projects()
+        if idx < 0 or idx >= len(projects):
+            send_message(chat_id, "⚠️ Proyecto no encontrado.")
+            return
+        path, label = projects[idx]
+        set_current_workspace(path, chat_id)
+        msg_text, markup = build_project_selection_message(chat_id)
+        edit_message(chat_id, message_id, msg_text, reply_markup=markup)
+        return
+
+    if data.startswith("set_session:"):
+        target = data.split(":", 1)[1]
+        if target == "clear":
+            set_active_conversation(chat_id, None)
+        else:
+            set_active_conversation(chat_id, target)
+        msg_text, markup = build_sessions_message(chat_id)
+        edit_message(chat_id, message_id, msg_text, reply_markup=markup)
+        return
+
+    if data.startswith("quick:"):
+        macro_id = data.split(":", 1)[1]
+
+        def _run_macro():
+            out_text = execute_quick_macro(chat_id, macro_id)
+            send_message(chat_id, out_text, reply_to_id=message_id)
+
+        threading.Thread(target=_run_macro, daemon=True).start()
+        return
+
+    if data == "tts":
+        msg_text = (message.get("text") or message.get("caption") or "").strip()
+        if not msg_text:
+            send_message(chat_id, "⚠️ No hay texto para convertir a audio.", reply_to_id=message_id)
+            return
+
+        def _run_tts():
+            ok = send_tts_audio(chat_id, msg_text, reply_to_id=message_id)
+            if not ok:
+                send_message(
+                    chat_id,
+                    "⚠️ No se pudo generar el audio (verifica que Wyoming TTS esté activo).",
+                    reply_to_id=message_id,
+                )
+
+        threading.Thread(target=_run_tts, daemon=True).start()
+        return
+
     if data.startswith("cont:") or data.startswith("new:"):
         action, task_id = data.split(":", 1)
         task = pending_audio_tasks.pop(task_id, None)
@@ -1118,21 +2146,45 @@ def handle_callback_query(cb: dict):
         model_label = get_model_label(model)
         action_label = "Continuar sesión 💬" if continue_session else "Nueva sesión 🆕"
 
+        run_task_id = str(uuid.uuid4())[:8]
+        active_task = register_active_task(
+            run_task_id,
+            chat_id,
+            prompt=prompt,
+            model_label=model_label,
+            status_msg_id=message_id,
+            user_msg_id=user_msg_id,
+        )
+
         edit_message(
             chat_id,
             message_id,
             f"🧠 **AGY ejecutando ({action_label} • {model_label})**...\n\n📝 _{prompt}_",
+            reply_markup=build_stop_keyboard(run_task_id),
         )
 
         def worker():
-            response, conv_id = run_agy_subprocess(prompt, continue_session, chat_id, status_msg_id=message_id, model=model)
-            deliver_agy_response(
-                chat_id,
-                response,
-                conv_id,
-                status_msg_id=message_id,
-                user_msg_id=user_msg_id,
-            )
+            try:
+                response, conv_id = run_agy_subprocess(
+                    prompt,
+                    continue_session,
+                    chat_id,
+                    status_msg_id=message_id,
+                    model=model,
+                    task_id=run_task_id,
+                )
+                if active_task["cancel_event"].is_set():
+                    finish_cancelled_task(chat_id, message_id)
+                    return
+                deliver_agy_response(
+                    chat_id,
+                    response,
+                    conv_id,
+                    status_msg_id=message_id,
+                    user_msg_id=user_msg_id,
+                )
+            finally:
+                unregister_active_task(run_task_id)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1205,52 +2257,61 @@ def process_audio_message(msg: dict):
                     edit_message(chat_id, status_id, "🔇 No se ha detectado voz inteligible en el audio.")
                 return
 
-            intent, clean_prompt = detect_session_intent(raw_text)
+            clean_prompt = raw_text
             replied_conv_id = get_replied_conversation_id(msg)
 
-            target_conv_id = None
-            if intent is False:
-                # Explicit "new session" spoken by user overrides reply context
-                target_conv_id = None
-            elif replied_conv_id:
+            if replied_conv_id:
                 # Replying to a tracked message automatically continues that conversation
-                intent = True
+                continue_session = True
                 target_conv_id = replied_conv_id
+                action_label = "Continuar hilo 💬"
+            else:
+                # Not replying to any tracked message -> Always start a new conversation
+                continue_session = False
+                target_conv_id = None
+                action_label = "Nuevo chat 🆕"
 
-            if intent is not None:
-                # Explicit intent or reply to tracked conversation -> Direct execution
-                model = get_current_model(chat_id)
-                model_label = get_model_label(model)
-                if target_conv_id:
-                    action_label = "Continuar hilo 💬"
-                elif intent:
-                    action_label = "Continuar sesión 💬"
-                else:
-                    action_label = "Nueva sesión limpia 🆕"
-                logger.info(
-                    f"Direct audio execution: {'CONTINUE' if intent else 'NEW'} "
-                    f"(conv_id={target_conv_id}). Clean prompt: {clean_prompt}"
-                )
+            model = get_current_model(chat_id)
+            model_label = get_model_label(model)
+            logger.info(
+                f"Direct audio execution: {'CONTINUE' if continue_session else 'NEW'} "
+                f"(conv_id={target_conv_id}, duration={duration:.1f}s). Prompt: {clean_prompt}"
+            )
 
-                initial_status = (
-                    f"🎙️ **Nota de voz recibida ({action_label} • {model_label})**\n"
-                    f"📝 _{clean_prompt}_\n\n"
-                    f"🧠 **AGY ejecutando tarea...**"
-                )
-                if status_id:
-                    edit_message(chat_id, status_id, initial_status)
-                else:
-                    sent = send_message(chat_id, initial_status, reply_to_id=msg_id)
-                    status_id = sent[0] if sent else None
+            initial_status = (
+                f"🎙️ **Nota de voz recibida ({action_label} • {model_label})**\n"
+                f"📝 _{clean_prompt}_\n\n"
+                f"🧠 **AGY ejecutando tarea...**"
+            )
+            run_task_id = str(uuid.uuid4())[:8]
+            stop_markup = build_stop_keyboard(run_task_id)
+            if status_id:
+                edit_message(chat_id, status_id, initial_status, reply_markup=stop_markup)
+            else:
+                sent = send_message(chat_id, initial_status, reply_to_id=msg_id, reply_markup=stop_markup)
+                status_id = sent[0] if sent else None
 
+            active_task = register_active_task(
+                run_task_id,
+                chat_id,
+                prompt=clean_prompt,
+                model_label=model_label,
+                status_msg_id=status_id,
+                user_msg_id=msg_id,
+            )
+            try:
                 response, conv_id = run_agy_subprocess(
                     clean_prompt,
-                    intent,
+                    continue_session,
                     chat_id,
                     status_msg_id=status_id,
                     model=model,
                     conversation_id=target_conv_id,
+                    task_id=run_task_id,
                 )
+                if active_task["cancel_event"].is_set():
+                    finish_cancelled_task(chat_id, status_id)
+                    return
                 deliver_agy_response(
                     chat_id,
                     response,
@@ -1259,40 +2320,8 @@ def process_audio_message(msg: dict):
                     reply_to_id=msg_id,
                     user_msg_id=msg_id,
                 )
-
-            else:
-                # No intent specified -> Offer interactive buttons
-                task_id = str(uuid.uuid4())[:8]
-                pending_audio_tasks[task_id] = {
-                    "text": clean_prompt,
-                    "chat_id": chat_id,
-                    "user_msg_id": msg_id,
-                    "created_at": time.time(),
-                }
-
-                keyboard = {
-                    "inline_keyboard": [
-                        [
-                            {"text": "💬 Continuar sesión", "callback_data": f"cont:{task_id}"},
-                            {"text": "🆕 Nueva sesión", "callback_data": f"new:{task_id}"},
-                        ],
-                        [
-                            {"text": "❌ Cancelar", "callback_data": f"cancel:{task_id}"}
-                        ]
-                    ]
-                }
-
-                prompt_text = (
-                    f"🎙️ **Transcripción:**\n"
-                    f"«{clean_prompt}»\n\n"
-                    f"_⏱️ Transcrito en {duration:.1f}s_\n"
-                    f"¿Cómo quieres ejecutar esta tarea?"
-                )
-
-                if status_id:
-                    edit_message(chat_id, status_id, prompt_text, reply_markup=keyboard)
-                else:
-                    send_message(chat_id, prompt_text, reply_to_id=msg_id, reply_markup=keyboard)
+            finally:
+                unregister_active_task(run_task_id)
 
         except Exception as e:
             logger.error(f"Error processing audio: {e}", exc_info=True)
@@ -1321,6 +2350,205 @@ def cleanup_old_images(directory: str, max_age_days: int = 3):
                     pass
     except Exception as e:
         logger.warning(f"Error during image cleanup: {e}")
+
+
+def parse_caption_routing(caption: str, replied_conv_id: Optional[str]) -> Tuple[bool, Optional[str], str]:
+    """Determine session continuation, target conversation ID, and clean prompt from a media caption."""
+    if caption in ["/c", "/continue"]:
+        return True, replied_conv_id, ""
+    if caption.startswith("/c ") or caption.startswith("/continue "):
+        return True, replied_conv_id, caption.split(" ", 1)[1].strip()
+    if caption.startswith("/c\n") or caption.startswith("/continue\n"):
+        return True, replied_conv_id, caption.split("\n", 1)[1].strip()
+    if caption == "/new":
+        return False, None, ""
+    if caption.startswith("/new ") or caption.startswith("/new\n"):
+        return False, None, caption[4:].strip()
+    if replied_conv_id:
+        return True, replied_conv_id, caption
+    return False, None, caption
+
+
+def get_action_label(continue_session: bool, target_conv_id: Optional[str]) -> str:
+    """Return a human-readable session routing label."""
+    if target_conv_id:
+        return "Continuar hilo 💬"
+    if continue_session:
+        return "Continuar sesión 💬"
+    return "Nuevo chat 🆕"
+
+
+def _flush_media_group(key: Tuple[int, str]):
+    """Pop a completed media group and dispatch all its images as a single AGY request."""
+    with _media_groups_lock:
+        group = pending_media_groups.pop(key, None)
+    if not group or not group.get("items"):
+        return
+    _process_image_batch(
+        chat_id=group["chat_id"],
+        items=group["items"],
+        caption=group["caption"],
+        replied_conv_id=group["replied_conv_id"],
+    )
+
+
+def _process_image_batch(
+    chat_id: int,
+    items: List[dict],
+    caption: str,
+    replied_conv_id: Optional[str],
+):
+    """Download one or more images (e.g. from a Telegram album) and run a single AGY conversation."""
+    items = sorted(items, key=lambda it: it.get("msg_id") or 0)
+    first_msg_id = items[0].get("msg_id")
+    all_msg_ids = [it.get("msg_id") for it in items if it.get("msg_id") is not None]
+    count = len(items)
+
+    continue_session, target_conv_id, user_prompt = parse_caption_routing(caption, replied_conv_id)
+
+    model = get_current_model(chat_id)
+    model_label = get_model_label(model)
+    action_label = get_action_label(continue_session, target_conv_id)
+
+    run_task_id = str(uuid.uuid4())[:8]
+    stop_markup = build_stop_keyboard(run_task_id)
+    downloading_text = (
+        f"🖼️ **Descargando imagen ({action_label} • {model_label})...**"
+        if count == 1
+        else f"🖼️ **Descargando {count} imágenes ({action_label} • {model_label})...**"
+    )
+    sent_status = send_message(
+        chat_id,
+        downloading_text,
+        reply_to_id=first_msg_id,
+        reply_markup=stop_markup,
+    )
+    status_id = sent_status[0] if sent_status else None
+    active_task = register_active_task(
+        run_task_id,
+        chat_id,
+        prompt=user_prompt or ("[Imagen]" if count == 1 else f"[{count} imágenes]"),
+        model_label=model_label,
+        status_msg_id=status_id,
+        user_msg_id=first_msg_id,
+    )
+
+    def worker():
+        try:
+            cleanup_old_images(IMAGE_DIR, max_age_days=3)
+
+            if active_task["cancel_event"].is_set():
+                finish_cancelled_task(chat_id, status_id)
+                return
+
+            downloaded_paths: List[str] = []
+            timestamp = time.strftime("%Y%m%d_%H%M%S")
+            send_chat_action(chat_id, "upload_photo")
+            for idx, item in enumerate(items, start=1):
+                if active_task["cancel_event"].is_set():
+                    finish_cancelled_task(chat_id, status_id)
+                    return
+
+                img_filename = f"img_{timestamp}_{idx}_{uuid.uuid4().hex[:6]}{item['ext']}"
+                dest_path = os.path.join(IMAGE_DIR, img_filename)
+                if download_telegram_file(item["file_id"], dest_path):
+                    downloaded_paths.append(dest_path)
+                else:
+                    logger.warning(
+                        f"Failed to download image {idx}/{count} (msg_id={item.get('msg_id')})"
+                    )
+
+            if not downloaded_paths:
+                if status_id:
+                    err_msg = (
+                        "❌ Error al descargar la imagen de Telegram."
+                        if count == 1
+                        else "❌ Error al descargar las imágenes de Telegram."
+                    )
+                    edit_message(
+                        chat_id,
+                        status_id,
+                        err_msg,
+                        reply_markup={"inline_keyboard": []},
+                    )
+                return
+
+            if active_task["cancel_event"].is_set():
+                finish_cancelled_task(chat_id, status_id)
+                return
+
+            received_count = len(downloaded_paths)
+            header = (
+                f"🖼️ **Imagen recibida ({action_label} • {model_label})**"
+                if received_count == 1
+                else f"🖼️ **{received_count} imágenes recibidas ({action_label} • {model_label})**"
+            )
+            analyze_line = (
+                "🧠 **AGY analizando imagen...**"
+                if received_count == 1
+                else f"🧠 **AGY analizando {received_count} imágenes...**"
+            )
+            if user_prompt:
+                initial_status = f"{header}\n📝 _{user_prompt}_\n\n{analyze_line}"
+            else:
+                initial_status = f"{header}\n{analyze_line}"
+
+            if status_id:
+                edit_message(chat_id, status_id, initial_status, reply_markup=stop_markup)
+
+            if received_count == 1:
+                dest_path = downloaded_paths[0]
+                if user_prompt:
+                    prompt = (
+                        f"El usuario ha compartido una imagen adjunta guardada localmente en la ruta: '{dest_path}'.\n"
+                        f"Por favor, examínala usando tu herramienta `read_file` y atiende a su petición:\n\n{user_prompt}"
+                    )
+                else:
+                    prompt = (
+                        f"El usuario ha compartido una imagen adjunta guardada localmente en la ruta: '{dest_path}'.\n"
+                        f"Por favor, examínala detalladamente usando tu herramienta `read_file` y describe su contenido, detecta cualquier texto o datos relevantes y ofrece tu asistencia."
+                    )
+            else:
+                paths_list = "\n".join(f"- '{p}'" for p in downloaded_paths)
+                if user_prompt:
+                    prompt = (
+                        f"El usuario ha compartido {received_count} imágenes adjuntas en un mismo mensaje, guardadas localmente en las rutas:\n"
+                        f"{paths_list}\n\n"
+                        f"Por favor, examínalas todas usando tu herramienta `read_file` y atiende a su petición:\n\n{user_prompt}"
+                    )
+                else:
+                    prompt = (
+                        f"El usuario ha compartido {received_count} imágenes adjuntas en un mismo mensaje, guardadas localmente en las rutas:\n"
+                        f"{paths_list}\n\n"
+                        f"Por favor, examínalas todas detalladamente usando tu herramienta `read_file`, describe su contenido, detecta cualquier texto o datos relevantes y ofrece tu asistencia."
+                    )
+
+            response, conv_id = run_agy_subprocess(
+                prompt,
+                continue_session,
+                chat_id,
+                status_msg_id=status_id,
+                model=model,
+                conversation_id=target_conv_id,
+                task_id=run_task_id,
+            )
+            if active_task["cancel_event"].is_set():
+                finish_cancelled_task(chat_id, status_id)
+                return
+            deliver_agy_response(
+                chat_id,
+                response,
+                conv_id,
+                status_msg_id=status_id,
+                reply_to_id=first_msg_id,
+                user_msg_id=first_msg_id,
+            )
+            if conv_id and len(all_msg_ids) > 1:
+                save_message_conversations(chat_id, all_msg_ids, conv_id)
+        finally:
+            unregister_active_task(run_task_id)
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def process_image_message(msg: dict):
@@ -1359,98 +2587,187 @@ def process_image_message(msg: dict):
 
     caption = msg.get("caption", "").strip()
     replied_conv_id = get_replied_conversation_id(msg)
-    continue_session = False
-    target_conv_id = None
-    user_prompt = caption
+    item = {"file_id": file_id, "ext": ext, "msg_id": msg_id}
 
-    if caption in ["/c", "/continue"]:
-        continue_session = True
-        target_conv_id = replied_conv_id
-        user_prompt = ""
-    elif caption.startswith("/c ") or caption.startswith("/continue "):
-        continue_session = True
-        target_conv_id = replied_conv_id
-        user_prompt = caption.split(" ", 1)[1].strip()
-    elif caption.startswith("/c\n") or caption.startswith("/continue\n"):
-        continue_session = True
-        target_conv_id = replied_conv_id
-        user_prompt = caption.split("\n", 1)[1].strip()
-    elif caption == "/new":
-        continue_session = False
-        target_conv_id = None
-        user_prompt = ""
-    elif caption.startswith("/new ") or caption.startswith("/new\n"):
-        continue_session = False
-        target_conv_id = None
-        user_prompt = caption[4:].strip()
-    elif replied_conv_id:
-        continue_session = True
-        target_conv_id = replied_conv_id
-        user_prompt = caption
-    else:
-        continue_session = False
-        target_conv_id = None
-        user_prompt = caption
+    media_group_id = msg.get("media_group_id")
+    if media_group_id is not None:
+        key = (chat_id, str(media_group_id))
+        with _media_groups_lock:
+            group = pending_media_groups.get(key)
+            if group is None:
+                group = {
+                    "chat_id": chat_id,
+                    "items": [item],
+                    "caption": caption,
+                    "replied_conv_id": replied_conv_id,
+                    "timer": None,
+                }
+                pending_media_groups[key] = group
+            else:
+                if group["timer"] is not None:
+                    group["timer"].cancel()
+                group["items"].append(item)
+                if caption and not group["caption"]:
+                    group["caption"] = caption
+                if replied_conv_id and not group["replied_conv_id"]:
+                    group["replied_conv_id"] = replied_conv_id
+
+            timer = threading.Timer(MEDIA_GROUP_DEBOUNCE_SECONDS, _flush_media_group, args=(key,))
+            timer.daemon = True
+            group["timer"] = timer
+            timer.start()
+        return
+
+    _process_image_batch(chat_id, [item], caption, replied_conv_id)
+
+
+def process_file_message(msg: dict):
+    """Download a Telegram document/video/animation and pass it to an AGY conversation."""
+    from_user = msg.get("from", {})
+    user_id = str(from_user.get("id"))
+    username = from_user.get("username", "unknown")
+    chat_id = msg["chat"]["id"]
+    msg_id = msg.get("message_id")
+
+    if ALLOWED_USERS and user_id not in ALLOWED_USERS:
+        logger.warning(f"Unauthorized file from user_id={user_id} (@{username})")
+        return
+
+    media_obj = None
+    default_name = "archivo"
+    if "document" in msg:
+        media_obj = msg["document"]
+    elif "video" in msg:
+        media_obj = msg["video"]
+        default_name = "video.mp4"
+    elif "animation" in msg:
+        media_obj = msg["animation"]
+        default_name = "animation.mp4"
+
+    if not isinstance(media_obj, dict):
+        return
+
+    file_id = media_obj.get("file_id")
+    if not file_id:
+        return
+
+    mime = media_obj.get("mime_type", "")
+    file_size = media_obj.get("file_size") or 0
+    original_name = media_obj.get("file_name") or default_name
+
+    if not os.path.splitext(original_name)[1] and mime:
+        guessed_ext = mimetypes.guess_extension(mime) or ""
+        if guessed_ext:
+            original_name = f"{original_name}{guessed_ext}"
+
+    if file_size > 20 * 1024 * 1024:
+        size_mb = file_size / (1024 * 1024)
+        send_message(
+            chat_id,
+            f"❌ El archivo `{original_name}` ({size_mb:.1f} MB) supera el límite de 20 MB de la API estándar de Telegram.",
+            reply_to_id=msg_id,
+        )
+        return
+
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", os.path.basename(original_name)) or "archivo.bin"
+    caption = msg.get("caption", "").strip()
+    replied_conv_id = get_replied_conversation_id(msg)
+    continue_session, target_conv_id, user_prompt = parse_caption_routing(caption, replied_conv_id)
 
     model = get_current_model(chat_id)
     model_label = get_model_label(model)
-    if target_conv_id:
-        action_label = "Continuar hilo 💬"
-    elif continue_session:
-        action_label = "Continuar sesión 💬"
-    else:
-        action_label = "Nuevo chat 🆕"
+    action_label = get_action_label(continue_session, target_conv_id)
 
-    sent_status = send_message(chat_id, f"🖼️ **Descargando imagen ({action_label} • {model_label})...**", reply_to_id=msg_id)
+    run_task_id = str(uuid.uuid4())[:8]
+    stop_markup = build_stop_keyboard(run_task_id)
+    sent_status = send_message(
+        chat_id,
+        f"📎 **Descargando archivo `{original_name}` ({action_label} • {model_label})...**",
+        reply_to_id=msg_id,
+        reply_markup=stop_markup,
+    )
     status_id = sent_status[0] if sent_status else None
+    active_task = register_active_task(
+        run_task_id,
+        chat_id,
+        prompt=user_prompt or f"[Archivo: {original_name}]",
+        model_label=model_label,
+        status_msg_id=status_id,
+        user_msg_id=msg_id,
+    )
 
     def worker():
-        cleanup_old_images(IMAGE_DIR, max_age_days=3)
+        try:
+            cleanup_old_images(FILES_DIR, max_age_days=3)
 
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        img_filename = f"img_{timestamp}_{uuid.uuid4().hex[:6]}{ext}"
-        dest_path = os.path.join(IMAGE_DIR, img_filename)
+            if active_task["cancel_event"].is_set():
+                finish_cancelled_task(chat_id, status_id)
+                return
 
-        send_chat_action(chat_id, "upload_photo")
-        if not download_telegram_file(file_id, dest_path):
+            timestamp = time.strftime("%Y%m%d_%H%M%S")
+            dest_filename = f"{timestamp}_{uuid.uuid4().hex[:6]}_{safe_name}"
+            dest_path = os.path.join(FILES_DIR, dest_filename)
+
+            send_chat_action(chat_id, "upload_document")
+            if not download_telegram_file(file_id, dest_path):
+                if status_id:
+                    edit_message(
+                        chat_id,
+                        status_id,
+                        f"❌ Error al descargar el archivo `{original_name}` de Telegram.",
+                        reply_markup={"inline_keyboard": []},
+                    )
+                return
+
+            if active_task["cancel_event"].is_set():
+                finish_cancelled_task(chat_id, status_id)
+                return
+
+            initial_status = f"📎 **Archivo recibido: `{original_name}` ({action_label} • {model_label})**\n🧠 **AGY analizando archivo...**"
+            if user_prompt:
+                initial_status = f"📎 **Archivo recibido: `{original_name}` ({action_label} • {model_label})**\n📝 _{user_prompt}_\n\n🧠 **AGY analizando archivo...**"
+
             if status_id:
-                edit_message(chat_id, status_id, "❌ Error al descargar la imagen de Telegram.")
-            return
+                edit_message(chat_id, status_id, initial_status, reply_markup=stop_markup)
 
-        initial_status = f"🖼️ **Imagen recibida ({action_label} • {model_label})**\n🧠 **AGY analizando imagen...**"
-        if user_prompt:
-            initial_status = f"🖼️ **Imagen recibida ({action_label} • {model_label})**\n📝 _{user_prompt}_\n\n🧠 **AGY analizando imagen...**"
+            mime_info = mime or "desconocido"
+            if user_prompt:
+                prompt = (
+                    f"El usuario ha enviado un archivo adjunto (`{original_name}`, tipo: {mime_info}) "
+                    f"guardado localmente en la ruta: '{dest_path}'.\n"
+                    f"Por favor, inspecciónalo (por ejemplo usando tu herramienta `read_file` o herramientas apropiadas) "
+                    f"y atiende a su petición:\n\n{user_prompt}"
+                )
+            else:
+                prompt = (
+                    f"El usuario ha enviado un archivo adjunto (`{original_name}`, tipo: {mime_info}) "
+                    f"guardado localmente en la ruta: '{dest_path}'.\n"
+                    f"Por favor, examínalo detalladamente (usando `read_file` o herramientas apropiadas), "
+                    f"resume su contenido o estructura principal y ofrece tu asistencia."
+                )
 
-        if status_id:
-            edit_message(chat_id, status_id, initial_status)
-
-        if user_prompt:
-            prompt = (
-                f"El usuario ha compartido una imagen adjunta guardada localmente en la ruta: '{dest_path}'.\n"
-                f"Por favor, examínala usando tu herramienta `read_file` y atiende a su petición:\n\n{user_prompt}"
+            response, conv_id = run_agy_subprocess(
+                prompt,
+                continue_session,
+                chat_id,
+                status_msg_id=status_id,
+                model=model,
+                conversation_id=target_conv_id,
+                task_id=run_task_id,
             )
-        else:
-            prompt = (
-                f"El usuario ha compartido una imagen adjunta guardada localmente en la ruta: '{dest_path}'.\n"
-                f"Por favor, examínala detalladamente usando tu herramienta `read_file` y describe su contenido, detecta cualquier texto o datos relevantes y ofrece tu asistencia."
+            if active_task["cancel_event"].is_set():
+                finish_cancelled_task(chat_id, status_id)
+                return
+            deliver_agy_response(
+                chat_id,
+                response,
+                conv_id,
+                status_msg_id=status_id,
+                reply_to_id=msg_id,
+                user_msg_id=msg_id,
             )
-
-        response, conv_id = run_agy_subprocess(
-            prompt,
-            continue_session,
-            chat_id,
-            status_msg_id=status_id,
-            model=model,
-            conversation_id=target_conv_id,
-        )
-        deliver_agy_response(
-            chat_id,
-            response,
-            conv_id,
-            status_msg_id=status_id,
-            reply_to_id=msg_id,
-            user_msg_id=msg_id,
-        )
+        finally:
+            unregister_active_task(run_task_id)
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -1486,36 +2803,227 @@ def handle_message(msg: dict):
             process_audio_message(msg)
             return
 
+    # Check for general files (documents, videos, animations)
+    if any(k in msg for k in ("document", "video", "animation")):
+        process_file_message(msg)
+        return
+
     text = msg.get("text", "").strip()
     if not text:
         return
 
     logger.info(f"Message from @{username} ({user_id}): {text[:60]}")
 
+    # Strip optional @bot_username suffix on slash commands (e.g. /status@mybot)
+    if text.startswith("/"):
+        first_line, *rest_lines = text.split("\n", 1)
+        parts = first_line.split(" ", 1)
+        if "@" in parts[0]:
+            parts[0] = parts[0].split("@", 1)[0]
+            first_line = " ".join(parts)
+            text = first_line + (f"\n{rest_lines[0]}" if rest_lines else "")
+
     # Built-in commands
     if text in ["/start", "/help"]:
         current_model = get_current_model(chat_id)
         current_label = get_model_label(current_model)
+        current_ws = get_workspace_label(get_current_workspace(chat_id))
+        voice_on = get_voice_enabled(chat_id)
         welcome = (
             "🤖 **AGY Telegram Assistant**\n\n"
             "Conectado a tu agente Google Antigravity CLI (AGY).\n\n"
-            f"• **Modelo actual:** `{current_label}` (`{current_model}`)\n\n"
+            f"• **Modelo actual:** `{current_label}` (`{current_model}`)\n"
+            f"• **Proyecto activo:** `{current_ws}`\n"
+            f"• **Respuestas en voz:** {'🔊 Activadas' if voice_on else '🔇 Desactivadas'}\n\n"
             "**Instrucciones de uso:**\n"
-            "• **Nuevo chat:** Envía cualquier mensaje de texto o imagen para iniciar una conversación nueva (por defecto siempre es un nuevo chat).\n"
-            "• **Responder a un mensaje:** Haz *Responder (Reply)* sobre cualquier respuesta del bot para continuar automáticamente esa conversación concreta sin necesidad de `/c` (puedes llevar varias sesiones independientes en paralelo).\n"
-            "• **Continuar última sesión:** Usa `/c <prompt>` o `/continue <prompt>` para continuar la sesión más reciente.\n"
-            "• **Elegir modelo:** Usa `/model` o `/models` para cambiar el modelo de IA (se recuerda para nuevos chats y continuaciones, ideal si se agotan los tokens).\n"
-            "• **Imágenes:** Envía capturas o fotos (con o sin texto). Usa `/c` en el pie si quieres continuar la conversación previa.\n"
-            "• **Notas de voz:** Envía audio o notas de voz (di *'Nuevo chat'* o *'Continúa'*, o usa los botones interactivos).\n"
-            "• `/status` : Ver estado del host y modelo activo.\n"
-            "• `/help` : Ver este mensaje de ayuda."
+            "• **Nuevo chat:** Envía cualquier texto, imagen, archivo o nota de voz.\n"
+            "• **Responder a un mensaje:** Haz *Responder (Reply)* sobre cualquier respuesta del bot para continuar ese hilo.\n"
+            "• `/c <prompt>` : Continuar la última sesión (o la fijada con `/sessions`).\n"
+            "• `/project` : Cambiar el proyecto/directorio de trabajo activo.\n"
+            "• `/sessions` : Ver y retomar conversaciones recientes.\n"
+            "• `/model` : Cambiar el modelo de IA.\n"
+            "• `/quick` : Ejecutar atajos rápidos (git, docker, disco, RAM).\n"
+            "• `/voice` : Activar/desactivar respuestas automáticas en audio (TTS).\n"
+            "• `/send <ruta>` : Descargar un archivo o imagen del servidor al chat.\n"
+            "• `/stop` o `/stopall` : Detener ejecuciones en curso.\n"
+            "• `/status` : Ver estado del host, proyecto y modelo.\n"
+            "• `/restart` : Reiniciar el servicio del bot de forma segura."
         )
         send_message(chat_id, welcome, reply_to_id=msg.get("message_id"))
+        return
+
+    if text in ["/stop", "/cancel", "/parar", "/stop all", "/stopall"]:
+        reply_to = msg.get("reply_to_message")
+        replied_msg_id = reply_to.get("message_id") if isinstance(reply_to, dict) else None
+
+        if text in ["/stop all", "/stopall"]:
+            tasks = get_active_tasks_for_chat(chat_id)
+            if not tasks:
+                send_message(chat_id, "ℹ️ No hay ningún comando de AGY ejecutándose en este momento.", reply_to_id=msg.get("message_id"))
+                return
+            for t in tasks:
+                stop_active_task(t["task_id"])
+                if t.get("status_msg_id"):
+                    edit_message(
+                        chat_id,
+                        t["status_msg_id"],
+                        "🛑 **Deteniendo ejecución de AGY...**",
+                        reply_markup={"inline_keyboard": []},
+                    )
+            send_message(chat_id, f"🛑 Deteniendo **{len(tasks)}** comando(s) de AGY en ejecución.", reply_to_id=msg.get("message_id"))
+            return
+
+        if replied_msg_id is not None:
+            target_task = find_active_task_by_message(chat_id, replied_msg_id)
+            if target_task:
+                stop_active_task(target_task["task_id"])
+                if target_task.get("status_msg_id"):
+                    edit_message(
+                        chat_id,
+                        target_task["status_msg_id"],
+                        "🛑 **Deteniendo ejecución de AGY...**",
+                        reply_markup={"inline_keyboard": []},
+                    )
+                send_message(chat_id, "🛑 **Deteniendo el comando de AGY seleccionado...**", reply_to_id=msg.get("message_id"))
+                return
+
+        tasks = get_active_tasks_for_chat(chat_id)
+        if not tasks:
+            send_message(chat_id, "ℹ️ No hay ningún comando de AGY ejecutándose en este momento.", reply_to_id=msg.get("message_id"))
+        elif len(tasks) == 1:
+            t = tasks[0]
+            stop_active_task(t["task_id"])
+            if t.get("status_msg_id"):
+                edit_message(
+                    chat_id,
+                    t["status_msg_id"],
+                    "🛑 **Deteniendo ejecución de AGY...**",
+                    reply_markup={"inline_keyboard": []},
+                )
+            preview = (t.get("prompt") or "").replace("\n", " ")[:60]
+            if len(t.get("prompt") or "") > 60:
+                preview += "..."
+            send_message(
+                chat_id,
+                f"🛑 **Deteniendo comando de AGY:**\n📝 _{preview}_",
+                reply_to_id=msg.get("message_id"),
+            )
+        else:
+            keyboard_buttons = []
+            lines = ["🛑 **Hay varios comandos de AGY en ejecución.**\nSelecciona cuál quieres detener:\n"]
+            for idx, t in enumerate(tasks, 1):
+                preview = (t.get("prompt") or "Sin texto").replace("\n", " ")[:45]
+                if len(t.get("prompt") or "") > 45:
+                    preview += "..."
+                lines.append(f"{idx}. `{t.get('model_label') or 'AGY'}` — _{preview}_")
+                keyboard_buttons.append([{"text": f"🛑 Detener #{idx}: {preview[:28]}", "callback_data": f"stop:{t['task_id']}"}])
+            keyboard_buttons.append([{"text": "🛑 Detener TODOS", "callback_data": "stop_all"}])
+            send_message(
+                chat_id,
+                "\n".join(lines),
+                reply_to_id=msg.get("message_id"),
+                reply_markup={"inline_keyboard": keyboard_buttons},
+            )
         return
 
     if text == "/status":
         status_text = get_system_status(chat_id)
         send_message(chat_id, status_text, reply_to_id=msg.get("message_id"))
+        return
+
+    if text in ["/project", "/projects", "/cd"]:
+        msg_text, markup = build_project_selection_message(chat_id)
+        send_message(chat_id, msg_text, reply_to_id=msg.get("message_id"), reply_markup=markup)
+        return
+
+    if text.startswith("/project ") or text.startswith("/cd "):
+        target = text.split(" ", 1)[1].strip()
+        projects = get_available_projects()
+        matched = None
+        for path, label in projects:
+            if target.lower() in os.path.basename(path).lower() or target.lower() in label.lower():
+                matched = (path, label)
+                break
+        if not matched:
+            candidate = resolve_user_file_path(target, chat_id)
+            if os.path.isdir(candidate):
+                matched = (candidate, os.path.basename(candidate) or candidate)
+        if matched:
+            set_current_workspace(matched[0], chat_id)
+            send_message(
+                chat_id,
+                f"✅ **Proyecto activo:** `{get_workspace_label(matched[0])}`\n📁 `{matched[0]}`",
+                reply_to_id=msg.get("message_id"),
+            )
+        else:
+            send_message(
+                chat_id,
+                f"⚠️ No se encontró el proyecto `{target}`. Usa `/project` para ver la lista.",
+                reply_to_id=msg.get("message_id"),
+            )
+        return
+
+    if text in ["/sessions", "/history"]:
+        msg_text, markup = build_sessions_message(chat_id)
+        send_message(chat_id, msg_text, reply_to_id=msg.get("message_id"), reply_markup=markup)
+        return
+
+    if text in ["/quick", "/macros"]:
+        msg_text, markup = build_quick_macros_message(chat_id)
+        send_message(chat_id, msg_text, reply_to_id=msg.get("message_id"), reply_markup=markup)
+        return
+
+    if text in ["/voice", "/tts"]:
+        new_state = not get_voice_enabled(chat_id)
+        set_voice_enabled(chat_id, new_state)
+        state_str = "🔊 **Activadas**" if new_state else "🔇 **Desactivadas**"
+        send_message(
+            chat_id,
+            f"{state_str} las respuestas automáticas en audio (TTS).\n"
+            f"_También puedes pulsar el botón **🔊 Escuchar** debajo de cualquier respuesta larga._",
+            reply_to_id=msg.get("message_id"),
+        )
+        return
+
+    if text == "/voice on" or text == "/voice off":
+        new_state = text.endswith(" on")
+        set_voice_enabled(chat_id, new_state)
+        state_str = "🔊 **Activadas**" if new_state else "🔇 **Desactivadas**"
+        send_message(chat_id, f"{state_str} las respuestas en audio (TTS).", reply_to_id=msg.get("message_id"))
+        return
+
+    if text == "/send":
+        send_message(
+            chat_id,
+            "⚠️ Indica la ruta del archivo a enviar.\nEjemplo: `/send previews/captura.png` o `/send /ruta/al/archivo.pdf`",
+            reply_to_id=msg.get("message_id"),
+        )
+        return
+
+    if text.startswith("/send "):
+        raw_path = text.split(" ", 1)[1].strip()
+        resolved = resolve_user_file_path(raw_path, chat_id)
+        ok, info_msg = send_telegram_file(chat_id, resolved, reply_to_id=msg.get("message_id"))
+        if not ok:
+            send_message(chat_id, info_msg, reply_to_id=msg.get("message_id"))
+        return
+
+    if text == "/restart":
+        send_message(
+            chat_id,
+            "🔄 **Reiniciando el servicio del bot...**\nEstaré de vuelta en unos segundos.",
+            reply_to_id=msg.get("message_id"),
+        )
+        try:
+            subprocess.Popen(
+                ["systemd-run", "--user", "--on-active=2s", "systemctl", "--user", "restart", "agy-telegram-bot"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as e:
+            logger.warning(f"systemd-run restart failed, exiting process for supervisor restart: {e}")
+            os._exit(0)
         return
 
     if text in ["/model", "/models"]:
@@ -1571,11 +3079,11 @@ def handle_message(msg: dict):
 
     if text.startswith("/c ") or text.startswith("/continue "):
         continue_session = True
-        target_conv_id = replied_conv_id
+        target_conv_id = replied_conv_id or get_active_conversation(chat_id)
         prompt = text.split(" ", 1)[1].strip()
     elif text.startswith("/c\n") or text.startswith("/continue\n"):
         continue_session = True
-        target_conv_id = replied_conv_id
+        target_conv_id = replied_conv_id or get_active_conversation(chat_id)
         prompt = text.split("\n", 1)[1].strip()
     elif text == "/new":
         send_message(
@@ -1612,32 +3120,84 @@ def handle_message(msg: dict):
     else:
         action_label = "Nuevo chat 🆕"
 
+    run_task_id = str(uuid.uuid4())[:8]
     sent_status = send_message(
         chat_id,
         f"🧠 **AGY ejecutando ({action_label} • {model_label})...**",
         reply_to_id=msg_id,
+        reply_markup=build_stop_keyboard(run_task_id),
     )
     status_msg_id = sent_status[0] if sent_status else None
+    active_task = register_active_task(
+        run_task_id,
+        chat_id,
+        prompt=prompt,
+        model_label=model_label,
+        status_msg_id=status_msg_id,
+        user_msg_id=msg_id,
+    )
 
     def worker():
-        response, conv_id = run_agy_subprocess(
-            prompt,
-            continue_session,
-            chat_id,
-            status_msg_id=status_msg_id,
-            model=model,
-            conversation_id=target_conv_id,
-        )
-        deliver_agy_response(
-            chat_id,
-            response,
-            conv_id,
-            status_msg_id=status_msg_id,
-            reply_to_id=msg_id,
-            user_msg_id=msg_id,
-        )
+        try:
+            response, conv_id = run_agy_subprocess(
+                prompt,
+                continue_session,
+                chat_id,
+                status_msg_id=status_msg_id,
+                model=model,
+                conversation_id=target_conv_id,
+                task_id=run_task_id,
+            )
+            if active_task["cancel_event"].is_set():
+                finish_cancelled_task(chat_id, status_msg_id)
+                return
+            deliver_agy_response(
+                chat_id,
+                response,
+                conv_id,
+                status_msg_id=status_msg_id,
+                reply_to_id=msg_id,
+                user_msg_id=msg_id,
+                prompt_preview=prompt,
+            )
+        finally:
+            unregister_active_task(run_task_id)
 
     threading.Thread(target=worker, daemon=True).start()
+
+
+BOT_COMMANDS = [
+    {"command": "project", "description": "Cambiar el proyecto/directorio de trabajo"},
+    {"command": "sessions", "description": "Ver y retomar conversaciones recientes"},
+    {"command": "model", "description": "Elegir o cambiar el modelo de IA activo"},
+    {"command": "quick", "description": "Ejecutar atajos rápidos (git, docker, disco)"},
+    {"command": "voice", "description": "Activar/desactivar respuestas en audio (TTS)"},
+    {"command": "send", "description": "Enviar un archivo o imagen del servidor"},
+    {"command": "status", "description": "Ver estado del sistema, proyecto y modelo"},
+    {"command": "stop", "description": "Detener una ejecución de AGY en curso"},
+    {"command": "stopall", "description": "Detener todas las ejecuciones de AGY en curso"},
+    {"command": "c", "description": "Continuar sesión (/c <mensaje>)"},
+    {"command": "new", "description": "Iniciar un chat nuevo (/new <mensaje>)"},
+    {"command": "restart", "description": "Reiniciar el servicio del bot"},
+    {"command": "help", "description": "Mostrar ayuda e instrucciones de uso"},
+]
+
+
+def register_bot_commands() -> bool:
+    """Register slash commands with Telegram so clients show autocomplete suggestions."""
+    try:
+        resp = requests.post(
+            f"{BASE_URL}/setMyCommands",
+            json={"commands": BOT_COMMANDS},
+            timeout=10,
+        )
+        if resp.status_code == 200 and resp.json().get("ok"):
+            logger.info(f"Registered {len(BOT_COMMANDS)} Telegram bot commands.")
+            return True
+        logger.warning(f"Failed to register bot commands: HTTP {resp.status_code} {resp.text}")
+    except Exception as e:
+        logger.warning(f"Error registering bot commands: {e}")
+    return False
 
 
 def main():
@@ -1646,6 +3206,7 @@ def main():
     logger.info(f"AGY binary: {AGY_BIN}")
     logger.info(f"Whisper endpoint: {WHISPER_ENDPOINT}")
     logger.info(f"Workspace directory: {WORKSPACE_DIR}")
+    register_bot_commands()
 
     offset = None
 
